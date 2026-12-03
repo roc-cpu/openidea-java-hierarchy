@@ -27,6 +27,7 @@ The plugin parses source text. It does not call a language server or infer types
 - OpenIDEA keeps at most 200,000 index entries per project and stops indexing the remaining files, which then show no arrows. In one measurement, a project with 5,562 Java files produced 288,800 entries.
 - When an implementation exists in the current module, the down arrow lists only implementations of that module. With many indirect implementations the list can be incomplete.
 - Renaming an overriding method previews the parent method and its other implementations as well. Check the preview before applying.
+- Call sites are matched by parameter count, so every overload with that count is listed. A parameter declared with a type variable, such as `set(T value)`, links to its override only when the subclass is not generic and names the type argument, as in `implements Base<String>`.
 
 ## Build and install
 
