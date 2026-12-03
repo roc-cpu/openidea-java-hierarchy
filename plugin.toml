@@ -1,0 +1,38 @@
+id = "roc.java-hierarchy"
+name = "Java Hierarchy"
+version = "0.1.0"
+description = "Java 父子类方法互跳，精确跳转同名方法，并从图标跳到 Spring Bean 定义。"
+authors = ["roc"]
+license = "Apache-2.0"
+categories = ["languages"]
+engines.openidea = "^1.3"
+wasm = "dist/plugin.wasm"
+activation = ["on-language:java"]
+
+[capabilities]
+required = ["project.read"]
+
+[[contributes.providers]]
+kinds = ["completion"]
+languages = ["java"]
+
+[[contributes.markerIcons]]
+id = "super-method"
+icon = "icons/up.svg"
+markers = ["super."]
+tooltip = "父类或接口中的方法"
+
+[[contributes.markerIcons]]
+id = "sub-method"
+icon = "icons/down.svg"
+markers = ["all."]
+tooltip = "实现或重写这个方法的方法"
+
+[[contributes.markerIcons]]
+id = "spring-bean"
+icon = "icons/bean.svg"
+markers = ["bean."]
+tooltip = "Spring Bean 定义"
+
+[[contributes.documentIndexers]]
+extensions = ["java"]
