@@ -120,6 +120,8 @@ struct Call {
 struct FileModel {
     package: String,
     imports: Vec<(String, String)>,
+    /// 按需导入的包名：import java.util.* 得到 java.util。
+    on_demand: Vec<String>,
     types: Vec<TypeDecl>,
     calls: Vec<Call>,
 }
@@ -168,16 +170,27 @@ impl DocumentIndexer for Hierarchy {
             }
             for method in &ty.methods {
                 let types = canonical_parameters(&model, &ty.type_parameters, method);
-                let key = format!("{owner}#{}", member(&method.name, &types));
-                edges.definitions.push(anchor(&key, method.name_range));
+                let candidates = parameter_candidate_lists(&model, &ty.type_parameters, method);
+                let mut members = member_candidates(&method.name, &candidates);
+                if members.is_empty() {
+                    members.push(member(&method.name, &types));
+                }
+                // 按需导入的类型有多个候选规范名，逐个发布定义，宿主会命中真实声明的那一个。
+                for member in &members {
+                    edges
+                        .definitions
+                        .push(anchor(&format!("{owner}#{member}"), method.name_range));
+                }
                 edges.definitions.push(anchor(
                     &call_key(&owner, &method.name, method.parameters),
                     method.name_range,
                 ));
                 if method.overridable {
-                    edges
-                        .markers
-                        .push(anchor(&format!("all.{key}"), method.name_range));
+                    // 只有主候选发布向下标记，避免同一位置出现两个箭头。
+                    edges.markers.push(anchor(
+                        &format!("all.{owner}#{}", members[0]),
+                        method.name_range,
+                    ));
                     let positional = declared_positional(
                         &method.name,
                         &types,
@@ -226,7 +239,6 @@ impl DocumentIndexer for Hierarchy {
                             .iter()
                             .map(|argument| canonical_type(&model, &ty.type_parameters, argument))
                             .collect();
-                        let exact = member(&method.name, &types);
                         let substituted = substituted_members(
                             &method.name,
                             &types,
@@ -234,11 +246,17 @@ impl DocumentIndexer for Hierarchy {
                             &method.type_parameters,
                             &arguments,
                         );
-                        for member in std::iter::once(exact).chain(
-                            substituted
-                                .into_iter()
-                                .filter(|member| member.contains('$') || member.contains('#')),
-                        ) {
+                        let mut parent_members = vec![member(&method.name, &types)];
+                        for member in substituted
+                            .into_iter()
+                            .filter(|member| member.contains('$') || member.contains('#'))
+                        {
+                            if !parent_members.contains(&member) {
+                                parent_members.push(member);
+                            }
+                        }
+                        parent_members.truncate(16);
+                        for member in &parent_members {
                             let parent_key = format!("{parent}#{member}");
                             edges
                                 .references
@@ -637,19 +655,39 @@ fn resolve_type(model: &FileModel, name: &str) -> Option<String> {
     if name.contains('.') {
         return Some(name.to_owned());
     }
+    // 单类型导入优先于同包类型和按需导入。
     if let Some((_, qualified)) = model.imports.iter().find(|(simple, _)| simple == name) {
         return Some(qualified.clone());
     }
-    model
-        .types
-        .iter()
-        .any(|ty| ty.name == name)
-        .then(|| qualify(&model.package, name))
+    if model.types.iter().any(|ty| ty.name == name) {
+        return Some(qualify(&model.package, name));
+    }
+    // java.lang.* 是隐式按需导入，已知类型优先按它解析，避免 import java.util.*
+    // 把 String 之类的类型推到不存在的 java.util.String 上。
+    if JAVA_LANG.contains(&name) {
+        return Some(format!("java.lang.{name}"));
+    }
+    // 按需导入：只有一个候选时才能确定类型；多个候选在 Java 里本身就有歧义。
+    let mut candidates: Vec<String> =
+        model.on_demand.iter().map(|package| qualify(package, name)).collect();
+    candidates.sort();
+    candidates.dedup();
+    if candidates.len() == 1 {
+        return candidates.pop();
+    }
+    None
 }
 
-/// 同 [`resolve_type`]，查不到时按同包处理。
+/// 父类、字段和返回类型用的解析：单类型导入和本文件声明优先，其余按同包处理。
+/// 不引入按需导入候选，避免同包类型被 import java.util.* 抢走（参数类型由 type_candidates 处理）。
 fn resolve_type_name(model: &FileModel, name: &str) -> Option<String> {
-    resolve_type(model, name).or_else(|| Some(qualify(&model.package, name)))
+    if name.contains('.') {
+        return Some(name.to_owned());
+    }
+    if let Some((_, qualified)) = model.imports.iter().find(|(simple, _)| simple == name) {
+        return Some(qualified.clone());
+    }
+    Some(qualify(&model.package, name))
 }
 
 /// `java.lang` 里常出现在参数位置的类型。单个文件里查不到 `java.lang` 有哪些类，靠这张表补包名，
@@ -868,6 +906,7 @@ fn parse_java(text: &str) -> FileModel {
     let mut model = FileModel {
         package: String::new(),
         imports: Vec::new(),
+        on_demand: Vec::new(),
         types: Vec::new(),
         calls: Vec::new(),
     };
@@ -893,9 +932,21 @@ fn parse_java(text: &str) -> FileModel {
                 cursor.skip_gap();
             }
             let imported = read_dotted(&mut cursor);
-            if let Some(simple) = imported.rsplit('.').next() {
-                if simple != "*" && !is_static {
-                    model.imports.push((simple.to_owned(), imported));
+            // import a.b.* 的 * 不在 read_dotted 的标识符里，需要单独消费，
+            // 否则它会被当成类型声明头的一部分，吞掉后面的导入。
+            let wildcard = cursor.rest().starts_with('*');
+            if wildcard {
+                cursor.bump();
+            }
+            if !is_static {
+                if wildcard {
+                    if !imported.is_empty() {
+                        model.on_demand.push(imported);
+                    }
+                } else if let Some(simple) = imported.rsplit('.').next() {
+                    if simple != "*" {
+                        model.imports.push((simple.to_owned(), imported));
+                    }
                 }
             }
             skip_word(&mut cursor, ";");
@@ -1705,19 +1756,100 @@ fn member(name: &str, types: &[String]) -> String {
     format!("{name}({})", types.join(","))
 }
 
-/// 方法的规范参数类型。声明类型自己的和方法自己的类型变量都保持原名。
+/// 方法的规范参数类型（主 key 使用第一个候选）。声明类型自己的和方法自己的类型变量都保持原名。
 fn canonical_parameters(
     model: &FileModel,
     type_parameters: &[String],
     method: &MethodDecl,
 ) -> Vec<String> {
+    parameter_candidate_lists(model, type_parameters, method)
+        .into_iter()
+        .filter_map(|mut candidates| (!candidates.is_empty()).then(|| candidates.remove(0)))
+        .collect()
+}
+
+/// 每个参数的候选规范类型。单类型导入和本文件声明是确定的；有按需导入时，java.lang、按需导入
+/// 和同包都可能是真实类型，全部列出交给宿主用父类实际发布的 key 去匹配。
+fn parameter_candidate_lists(
+    model: &FileModel,
+    type_parameters: &[String],
+    method: &MethodDecl,
+) -> Vec<Vec<String>> {
     let mut variables = type_parameters.to_vec();
     variables.extend(method.type_parameters.iter().cloned());
     method
         .parameter_erasures
         .iter()
-        .map(|erasure| canonical_type(model, &variables, erasure))
+        .map(|erasure| type_candidates(model, &variables, erasure))
         .collect()
+}
+
+/// 参数类型的候选规范名，按优先级排列。
+fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) -> Vec<String> {
+    let base = erasure.trim_end_matches("[]");
+    let suffix = &erasure[base.len()..];
+    let with_suffix = |name: String| format!("{name}{suffix}");
+    if base.contains('.') {
+        return vec![with_suffix(base.to_owned())];
+    }
+    if erasure.is_empty()
+        || type_variables.iter().any(|variable| variable == base)
+        || is_primitive(base)
+    {
+        // 保留数组后缀：T[] 的类型变量位置是 $0[]，不是 $0。
+        return vec![erasure.to_owned()];
+    }
+    if let Some((_, qualified)) = model.imports.iter().find(|(simple, _)| simple == base) {
+        return vec![with_suffix(qualified.clone())];
+    }
+    if model.types.iter().any(|ty| ty.name == base) {
+        return vec![with_suffix(qualify(&model.package, base))];
+    }
+    if model.on_demand.is_empty() {
+        let resolved = if JAVA_LANG.contains(&base) {
+            format!("java.lang.{base}")
+        } else {
+            qualify(&model.package, base)
+        };
+        return vec![with_suffix(resolved)];
+    }
+    // 顺序即优先级：java.lang、按需导入、同包兜底。主候选决定标记，全部候选都会发布定义，
+    // 让不同文件的主候选能命中对方发布的候选定义，同时避免同一位置出现两个箭头。
+    let mut out: Vec<String> = Vec::new();
+    if JAVA_LANG.contains(&base) {
+        out.push(with_suffix(format!("java.lang.{base}")));
+    }
+    for package in &model.on_demand {
+        out.push(with_suffix(qualify(package, base)));
+    }
+    out.push(with_suffix(qualify(&model.package, base)));
+    out.dedup();
+    out
+}
+
+/// 参数候选类型的笛卡尔积，最多 16 个成员名。
+fn member_candidates(name: &str, candidates: &[Vec<String>]) -> Vec<String> {
+    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+    for options in candidates {
+        let mut next = Vec::new();
+        for combo in &combos {
+            for option in options {
+                let mut extended = combo.clone();
+                extended.push(option.clone());
+                next.push(extended);
+            }
+        }
+        combos = next;
+        if combos.len() > 16 {
+            return Vec::new();
+        }
+    }
+    let mut out: Vec<String> = combos
+        .iter()
+        .map(|types| member(name, types))
+        .collect();
+    out.dedup();
+    out
 }
 
 /// 只擦除方法自己的类型变量，类的类型变量仍由父类实参的有序替换处理。
@@ -2957,6 +3089,125 @@ mod tests {
         assert_eq!(
             targets(&files, "b/Base.java", &down[0]),
             [where_is("a/Right.java", right, "save")]
+        );
+    }
+
+    #[test]
+    fn wildcard_imports_resolve_types_before_override_keys() {
+        let base = "package api;\nimport java.util.*;\ninterface Base { void save(List<String> values); }\n";
+        let child = "package impl;\nimport java.util.*;\nclass Child implements api.Base {\n    public void save(List<String> values) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        // 两边的 List 都来自 java.util.*，规范名必须一致，跨包重写关系才成立。
+        let up = resolvable_markers(&files, "impl/Child.java", "save");
+        assert_eq!(up, ["super.api.Base#save(java.util.List)"]);
+        assert_eq!(
+            targets(&files, "impl/Child.java", &up[0]),
+            [where_is("api/Base.java", base, "save")]
+        );
+        let down = resolvable_markers(&files, "api/Base.java", "save");
+        assert_eq!(down, ["all.api.Base#save(java.util.List)"]);
+        assert_eq!(
+            targets(&files, "api/Base.java", &down[0]),
+            [where_is("impl/Child.java", child, "save")]
+        );
+    }
+
+    #[test]
+    fn explicit_import_wins_over_a_wildcard_import() {
+        let base = "package api;\nimport java.util.*;\ninterface Base { void save(List value); }\n";
+        let child = "package impl;\nimport java.util.*;\nimport my.List;\nclass Child implements api.Base {\n    public void save(List value) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        // 子类显式导入 my.List，父类的 List 来自 java.util.*，两者不是同一个类型。
+        let up = keys_at(&files, "impl/Child.java", "save", |edges| &edges.markers);
+        assert_eq!(
+            up,
+            [
+                "all.impl.Child#save(my.List)",
+                "super.api.Base#save(my.List)"
+            ]
+        );
+        assert!(targets(&files, "impl/Child.java", &up[1]).is_empty());
+    }
+
+    #[test]
+    fn same_package_type_wins_over_a_wildcard_import() {
+        let base = "package a;\nimport java.util.*;\nclass List {}\ninterface Base { void save(List value); }\n";
+        let child = "package a;\nimport java.util.*;\nclass List {}\nclass Child implements Base {\n    public void save(List value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        // 同包声明的 List 优先于 java.util.*，两边都必须是 a.List。
+        let up = keys_at(&files, "a/Child.java", "save", |edges| &edges.markers);
+        assert_eq!(up, ["all.a.Child#save(a.List)", "super.a.Base#save(a.List)"]);
+        assert_eq!(
+            targets(&files, "a/Child.java", &up[1]),
+            [where_is("a/Base.java", base, "save")]
+        );
+    }
+
+    #[test]
+    fn wildcard_imports_resolve_parent_types() {
+        let base = "package api;\ninterface Base { void run(); }\n";
+        let child = "package app;\nimport api.*;\nclass Child implements api.Base {\n    public void run() {}\n}\n";
+        let files = [index("api/Base.java", base), index("app/Child.java", child)];
+        let up = keys_at(&files, "app/Child.java", "run", |edges| &edges.markers);
+        assert_eq!(up, ["all.app.Child#run()", "super.api.Base#run()"]);
+        assert_eq!(
+            targets(&files, "app/Child.java", &up[1]),
+            [where_is("api/Base.java", base, "run")]
+        );
+        assert_eq!(
+            marker_targets(&files, "api/Base.java", "run"),
+            [where_is("app/Child.java", child, "run")]
+        );
+    }
+
+    #[test]
+    fn wildcard_imports_resolve_receiver_types() {
+        let api = "package api;\nimport java.util.*;\ninterface Base { void save(List<String> values); }\n";
+        let demo = "package app;\nimport api.*;\nimport api.Base;\nclass Demo {\n    void go(Base base) { base.save(null); }\n}\n";
+        let files = [index("api/Base.java", api), index("app/Demo.java", demo)];
+        assert_eq!(
+            reference_targets(&files, "app/Demo.java", "save"),
+            [where_is("api/Base.java", api, "save")]
+        );
+    }
+
+    #[test]
+    fn static_wildcard_import_is_not_a_type_import() {
+        let text = "package a;\nimport static java.util.Collections.*;\nclass Demo {\n    void go() { emptyList(); }\n}\n";
+        let model = parse_java(text);
+        assert!(model.imports.is_empty());
+        assert!(model.on_demand.is_empty());
+    }
+
+    #[test]
+    fn java_lang_types_survive_a_wildcard_import() {
+        let base = "package api;\nimport java.util.*;\ninterface Base { void save(String value); }\n";
+        let child = "package impl;\nimport java.util.*;\nclass Child implements api.Base {\n    public void save(String value) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        // String 必须解析成 java.lang.String，而不是不存在的 java.util.String。
+        assert_eq!(
+            resolvable_markers(&files, "impl/Child.java", "save"),
+            ["super.api.Base#save(java.lang.String)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(java.lang.String)"]
+        );
+    }
+
+    #[test]
+    fn wildcard_imports_do_not_duplicate_arrows() {
+        let base = "package a;\nimport java.util.*;\ninterface Base { void save(List<String> values); }\n";
+        let child = "package a;\nimport java.util.*;\nclass Child implements Base {\n    public void save(List<String> values) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        // 两个文件有相同的两个候选，但只发布一个主候选标记，箭头不能重复。
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(java.util.List)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(java.util.List)"]
         );
     }
 
