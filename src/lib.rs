@@ -129,6 +129,29 @@ struct FileModel {
 impl DocumentIndexer for Hierarchy {
     fn index(&mut self, doc: &IndexDocument) -> Edges {
         let model = parse_java(&doc.text);
+        // 同包类型优先于按需导入：用项目符号索引确认同包是否真的存在该类型。
+        let project = host::project_of(&doc.path);
+        let same_package = |name: &str| -> bool {
+            let Some(project) = &project else {
+                return false;
+            };
+            let Ok(symbols) = project.symbols(name, 50) else {
+                return false;
+            };
+            symbols.iter().any(|symbol| {
+                symbol.name == name
+                    && matches!(
+                        symbol.kind.as_str(),
+                        "class" | "interface" | "enum" | "record" | "annotation"
+                    )
+                    && (model.package.is_empty()
+                        || symbol.container.as_deref() == Some(model.package.as_str())
+                        || symbol
+                            .location
+                            .path
+                            .contains(&format!("/{}/", model.package)))
+            })
+        };
         let mut edges = Edges::default();
         for ty in &model.types {
             let owner = qualify(&model.package, &ty.name);
@@ -169,8 +192,9 @@ impl DocumentIndexer for Hierarchy {
                     .push(alias(&format!("{owner}#"), &format!("{parent}#")));
             }
             for method in &ty.methods {
-                let types = canonical_parameters(&model, &ty.type_parameters, method);
-                let candidates = parameter_candidate_lists(&model, &ty.type_parameters, method);
+                let types = canonical_parameters(&model, &ty.type_parameters, method, &same_package);
+                let candidates =
+                    parameter_candidate_lists(&model, &ty.type_parameters, method, &same_package);
                 let mut members = member_candidates(&method.name, &candidates);
                 if members.is_empty() {
                     members.push(member(&method.name, &types));
@@ -2005,8 +2029,9 @@ fn canonical_parameters(
     model: &FileModel,
     type_parameters: &[String],
     method: &MethodDecl,
+    same_package: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
-    parameter_candidate_lists(model, type_parameters, method)
+    parameter_candidate_lists(model, type_parameters, method, same_package)
         .into_iter()
         .filter_map(|mut candidates| (!candidates.is_empty()).then(|| candidates.remove(0)))
         .collect()
@@ -2018,18 +2043,24 @@ fn parameter_candidate_lists(
     model: &FileModel,
     type_parameters: &[String],
     method: &MethodDecl,
+    same_package: &dyn Fn(&str) -> bool,
 ) -> Vec<Vec<String>> {
     let mut variables = type_parameters.to_vec();
     variables.extend(method.type_parameters.iter().cloned());
     method
         .parameter_erasures
         .iter()
-        .map(|erasure| type_candidates(model, &variables, erasure))
+        .map(|erasure| type_candidates(model, &variables, erasure, same_package))
         .collect()
 }
 
 /// 参数类型的候选规范名，按优先级排列。
-fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) -> Vec<String> {
+fn type_candidates(
+    model: &FileModel,
+    type_variables: &[String],
+    erasure: &str,
+    same_package: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let base = erasure.trim_end_matches("[]");
     let suffix = &erasure[base.len()..];
     let with_suffix = |name: String| format!("{name}{suffix}");
@@ -2075,12 +2106,19 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
         // 已知 JDK 类型只保留唯一候选，避免把不存在的包发布成关系键。
         out.push(with_suffix(qualify(package.as_str(), base)));
     } else if !packages.is_empty() {
-        // 项目类型：所有按需导入都是候选，全部发布到关系命名空间，由宿主匹配真实声明。
-        for package in packages {
-            out.push(with_suffix(qualify(package.as_str(), base)));
+        if same_package(base) {
+            // 同包类型确实存在：按 Java 优先级只保留同包候选，避免把无关重载连成关系。
+            out.push(with_suffix(qualify(&model.package, base)));
+        } else {
+            // 项目类型：非 JDK 包优先，所有按需导入都是候选。
+            packages.sort_by_key(|package| {
+                JDK_TYPES.iter().any(|(jdk, _)| *jdk == package.as_str())
+            });
+            for package in packages {
+                out.push(with_suffix(qualify(package.as_str(), base)));
+            }
+            out.push(with_suffix(qualify(&model.package, base)));
         }
-        // 同包类型优先于按需导入，必须保留同包候选，否则接口同包的 DTO 会解析到不存在的包。
-        out.push(with_suffix(qualify(&model.package, base)));
     } else {
         out.push(with_suffix(qualify(&model.package, base)));
     }
@@ -4837,6 +4875,49 @@ mod tests {
         );
         assert_eq!(
             resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(api.User)"]
+        );
+    }
+
+    #[test]
+    fn unrelated_overload_with_wildcard_guess_is_not_linked() {
+        let host = MockHost::install();
+        host.add_file("/project/api/User.java", "package api;\npublic class User {}\n");
+        host.add_file("/project/model/User.java", "package model;\npublic class User {}\n");
+        host.add_file("/project/api/Base.java", "package api;\nimport model.*;\npublic interface Base { void save(User value); }\n");
+        host.add_file("/project/impl/Child.java", "package impl;\nimport api.User;\npublic class Child implements api.Base {\n    @Override public void save(api.User value) {}\n    public void save(model.User value) {}\n}\n");
+        host.set_symbols(
+            "/project",
+            vec![SymbolInfo {
+                name: "User".into(),
+                kind: "class".into(),
+                container: None,
+                location: Location { path: "/project/api/User.java".into(), range: Range::default() },
+            }],
+        );
+        let base = "package api;\nimport model.*;\npublic interface Base { void save(User value); }\n";
+        let child = "package impl;\nimport api.User;\npublic class Child implements api.Base {\n    @Override public void save(api.User value) {}\n    public void save(model.User value) {}\n}\n";
+        let e1 = Hierarchy.index(&IndexDocument {
+            path: "/project/api/Base.java".into(),
+            text: base.into(),
+            symbols: vec![],
+        });
+        let e2 = Hierarchy.index(&IndexDocument {
+            path: "/project/impl/Child.java".into(),
+            text: child.into(),
+            symbols: vec![],
+        });
+        let files = vec![
+            ("/project/api/Base.java".to_string(), base.to_string(), e1),
+            ("/project/impl/Child.java".to_string(), child.to_string(), e2),
+        ];
+        // 接口的 User 是同包的 api.User；model.User 重载不能把无关关系连进来。
+        assert_eq!(
+            resolvable_markers(&files, "/project/impl/Child.java", "save"),
+            ["super.api.Base#save(api.User)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "/project/api/Base.java", "save"),
             ["all.api.Base#save(api.User)"]
         );
     }
