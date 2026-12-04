@@ -4748,6 +4748,46 @@ mod tests {
     }
 
     #[test]
+    fn annotation_string_with_paren_does_not_break_method() {
+        let text = "package a;\nclass Demo {\n    @Foo(regexp = \")\")\n    public void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn annotation_string_with_brace_does_not_break_method() {
+        let text = "package a;\nclass Demo {\n    @Foo(pattern = \"{\")\n    public void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn char_literal_with_paren_does_not_break_method() {
+        let text = "package a;\nclass Demo {\n    char c = ')';\n    void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn array_initializer_field_does_not_break_method() {
+        let text = "package a;\nclass Demo {\n    int[] values = {1, 2, 3};\n    void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn annotation_element_with_default_is_not_a_method() {
+        let text = "package a;\n@interface Foo {\n    String value() default \"x\";\n}\n";
+        let model = parse_java(text);
+        // 注解元素不参与方法重写关系，不索引。
+        assert!(model.types[0].methods.is_empty(), "{:?}", model.types[0].methods);
+    }
+
+    #[test]
     fn same_package_types_from_other_files_resolve() {
         let base = "package a;\ninterface Base { void save(User value); }\n";
         let child = "package a;\nclass Child implements Base {\n    public void save(User value) {}\n}\n";
