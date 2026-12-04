@@ -724,13 +724,21 @@ fn resolve_type(model: &FileModel, name: &str) -> Option<String> {
     if JAVA_LANG.contains(&name) {
         return Some(format!("java.lang.{name}"));
     }
-    // 按需导入：只有一个候选时才能确定类型；多个候选在 Java 里本身就有歧义。
-    let mut candidates: Vec<String> =
-        model.on_demand.iter().map(|package| qualify(package, name)).collect();
-    candidates.sort();
-    candidates.dedup();
+    // 按需导入：按包名排序，已知 JDK 类型直接确定；其余只有一个候选时才能确定。
+    let mut packages: Vec<&String> = model.on_demand.iter().collect();
+    packages.sort();
+    if let Some(package) = packages
+        .iter()
+        .find(|package| jdk_package(name) == Some(package.as_str()))
+    {
+        return Some(qualify(package.as_str(), name));
+    }
+    let candidates: Vec<String> = packages
+        .iter()
+        .map(|package| qualify(package.as_str(), name))
+        .collect();
     if candidates.len() == 1 {
-        return candidates.pop();
+        return Some(candidates[0].clone());
     }
     None
 }
@@ -842,6 +850,166 @@ const JAVA_LANG: &[&str] = &[
     "SafeVarargs",
     "SuppressWarnings",
 ];
+
+/// 常见 JDK 类型所在的包。多个按需导入同时存在时，用它确定唯一类型，
+/// 保证参数身份与导入顺序无关（java.io 没有 List，List 一定是 java.util.List）。
+const JDK_TYPES: &[(&str, &[&str])] = &[
+    (
+        "java.util",
+        &[
+            "List", "Map", "Set", "Collection", "Queue", "Deque", "ArrayList", "LinkedList",
+            "HashMap", "LinkedHashMap", "TreeMap", "HashSet", "LinkedHashSet", "TreeSet",
+            "ArrayDeque", "PriorityQueue", "Optional", "OptionalInt", "OptionalLong",
+            "OptionalDouble", "Iterator", "ListIterator", "Random", "Scanner", "StringJoiner",
+            "UUID", "Arrays", "Collections", "Objects", "Comparator", "Spliterator", "BitSet",
+            "Calendar", "Date", "Timer", "TimerTask", "Vector", "Stack", "Hashtable",
+            "Properties", "ResourceBundle", "Currency", "Locale", "EventObject",
+        ],
+    ),
+    (
+        "java.util.concurrent",
+        &[
+            "ExecutorService", "Executors", "Future", "CompletableFuture", "ConcurrentHashMap",
+            "ConcurrentMap", "CountDownLatch", "CyclicBarrier", "Semaphore", "ThreadPoolExecutor",
+            "ScheduledExecutorService", "TimeUnit", "Executor", "Callable", "FutureTask",
+        ],
+    ),
+    (
+        "java.util.function",
+        &[
+            "Function", "BiFunction", "Consumer", "BiConsumer", "Supplier", "Predicate",
+            "BiPredicate", "UnaryOperator", "BinaryOperator",
+        ],
+    ),
+    (
+        "java.util.stream",
+        &["Stream", "IntStream", "LongStream", "DoubleStream", "Collector", "Collectors"],
+    ),
+    (
+        "java.util.regex",
+        &["Pattern", "Matcher", "MatchResult"],
+    ),
+    (
+        "java.util.logging",
+        &[
+            "Logger", "LogManager", "Handler", "ConsoleHandler", "FileHandler", "Level",
+            "LogRecord", "Formatter", "SimpleFormatter", "XMLFormatter",
+        ],
+    ),
+    (
+        "java.io",
+        &[
+            "File", "InputStream", "OutputStream", "Reader", "Writer", "BufferedReader",
+            "BufferedWriter", "FileReader", "FileWriter", "FileInputStream", "FileOutputStream",
+            "ByteArrayInputStream", "ByteArrayOutputStream", "InputStreamReader",
+            "OutputStreamWriter", "PrintWriter", "PrintStream", "IOException",
+            "FileNotFoundException", "EOFException", "Serializable", "Closeable", "Flushable",
+            "RandomAccessFile", "DataInputStream", "DataOutputStream", "ObjectInputStream",
+            "ObjectOutputStream", "StringReader", "StringWriter", "CharArrayReader",
+            "CharArrayWriter",
+        ],
+    ),
+    (
+        "java.nio",
+        &[
+            "ByteBuffer", "CharBuffer", "DoubleBuffer", "FloatBuffer", "IntBuffer", "LongBuffer",
+            "ShortBuffer", "Buffer", "MappedByteBuffer",
+        ],
+    ),
+    (
+        "java.nio.file",
+        &[
+            "Path", "Paths", "Files", "FileVisitor", "SimpleFileVisitor", "FileVisitOption",
+            "LinkOption", "StandardOpenOption", "CopyOption", "DirectoryStream", "WatchService",
+            "WatchKey", "WatchEvent",
+        ],
+    ),
+    (
+        "java.nio.charset",
+        &["Charset", "StandardCharsets", "CharsetEncoder", "CharsetDecoder", "CodingErrorAction"],
+    ),
+    (
+        "java.net",
+        &[
+            "URL", "URI", "URLConnection", "HttpURLConnection", "Socket", "ServerSocket",
+            "DatagramSocket", "InetAddress", "Inet4Address", "Inet6Address", "NetworkInterface",
+            "Proxy", "Authenticator", "CookieManager", "HttpCookie", "MalformedURLException",
+        ],
+    ),
+    (
+        "java.net.http",
+        &["HttpClient", "HttpRequest", "HttpResponse", "WebSocket"],
+    ),
+    (
+        "java.time",
+        &[
+            "LocalDate", "LocalTime", "LocalDateTime", "ZonedDateTime", "OffsetDateTime",
+            "Instant", "Duration", "Period", "Year", "YearMonth", "MonthDay", "DateTimeFormatter",
+            "DateTimeFormatterBuilder", "ChronoUnit", "ZoneId", "ZoneOffset", "Clock", "DayOfWeek",
+            "Month",
+        ],
+    ),
+    (
+        "java.math",
+        &["BigInteger", "BigDecimal", "MathContext", "RoundingMode"],
+    ),
+    (
+        "java.sql",
+        &[
+            "Date", "Time", "Timestamp", "Connection", "DriverManager", "Statement",
+            "PreparedStatement", "CallableStatement", "ResultSet", "ResultSetMetaData",
+            "SQLException", "Types", "Blob", "Clob", "NClob", "Array", "Struct", "Ref", "RowId",
+            "SQLData", "SQLInput", "SQLOutput", "DatabaseMetaData", "ParameterMetaData",
+        ],
+    ),
+    (
+        "java.text",
+        &[
+            "DateFormat", "SimpleDateFormat", "NumberFormat", "DecimalFormat",
+            "DecimalFormatSymbols", "MessageFormat", "ChoiceFormat", "Collator",
+            "RuleBasedCollator", "ParsePosition", "FieldPosition", "Format",
+        ],
+    ),
+    (
+        "java.security",
+        &[
+            "MessageDigest", "Key", "KeyPair", "KeyPairGenerator", "PublicKey", "PrivateKey",
+            "Signature", "SecureRandom", "NoSuchAlgorithmException", "InvalidKeyException",
+            "NoSuchProviderException", "KeyStore", "Certificate",
+        ],
+    ),
+    (
+        "java.security.cert",
+        &["X509Certificate", "Certificate", "CertificateFactory", "CRL", "X509CRL"],
+    ),
+    (
+        "javax.crypto",
+        &["Cipher", "Mac", "KeyGenerator", "SecretKey", "IvParameterSpec", "GCMParameterSpec"],
+    ),
+    (
+        "javax.net.ssl",
+        &["SSLContext", "SSLSocket", "SSLSocketFactory", "TrustManager", "X509TrustManager"],
+    ),
+    (
+        "java.lang.reflect",
+        &[
+            "Field", "Method", "Constructor", "Modifier", "InvocationHandler", "Proxy", "Array",
+            "Type", "ParameterizedType", "GenericArrayType", "WildcardType", "TypeVariable",
+        ],
+    ),
+    (
+        "java.lang.annotation",
+        &["Annotation", "Retention", "Target", "Documented", "Inherited", "Repeatable"],
+    ),
+];
+
+/// 按需导入里能唯一确定 name 的包；多个包都有同名类型时返回 None（Java 本身有歧义）。
+fn jdk_package(name: &str) -> Option<&'static str> {
+    JDK_TYPES
+        .iter()
+        .find(|(_, names)| names.contains(&name))
+        .map(|(package, _)| *package)
+}
 
 fn is_primitive(name: &str) -> bool {
     matches!(
@@ -1890,8 +2058,18 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
     if JAVA_LANG.contains(&base) {
         out.push(with_suffix(format!("java.lang.{base}")));
     }
-    for package in &model.on_demand {
-        out.push(with_suffix(qualify(package, base)));
+    // 按需导入按包名排序，并用 JDK 类型表消除导入顺序依赖。
+    let mut packages: Vec<&String> = model.on_demand.iter().collect();
+    packages.sort();
+    if let Some(package) = packages
+        .iter()
+        .find(|package| jdk_package(base) == Some(package.as_str()))
+    {
+        out.push(with_suffix(qualify(package.as_str(), base)));
+    } else {
+        for package in packages {
+            out.push(with_suffix(qualify(package.as_str(), base)));
+        }
     }
     out.push(with_suffix(qualify(&model.package, base)));
     out.dedup();
@@ -4369,6 +4547,57 @@ mod tests {
             marker_targets(&files, "Demo.java", "service"),
             [where_is("UserService.java", service, "UserService")]
         );
+    }
+
+    #[test]
+    fn multiple_wildcard_imports_are_order_independent() {
+        let base = "package api;\nimport java.util.*;\nimport java.io.*;\npublic interface Base { void save(List<String> values); }\n";
+        let child = "package impl;\nimport java.io.*;\nimport java.util.*;\npublic class Child implements api.Base {\n    @Override public void save(List<String> values) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        // java.io 没有 List，两边都必须是 java.util.List，与导入顺序无关。
+        assert_eq!(
+            resolvable_markers(&files, "impl/Child.java", "save"),
+            ["super.api.Base#save(java.util.List)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(java.util.List)"]
+        );
+    }
+
+    #[test]
+    fn explicit_import_in_parent_matches_child_wildcards() {
+        let base = "package api;\nimport java.util.List;\nimport java.io.*;\npublic interface Base { void save(List<String> values); }\n";
+        let child = "package impl;\nimport java.io.*;\nimport java.util.*;\npublic class Child implements api.Base {\n    public void save(List<String> values) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "impl/Child.java", "save"),
+            ["super.api.Base#save(java.util.List)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(java.util.List)"]
+        );
+    }
+
+    #[test]
+    fn wildcard_imports_do_not_mix_unrelated_overloads() {
+        let base = "package api;\nimport java.util.*;\nimport java.io.*;\npublic interface Base { void save(List<String> values); void save(int count); }\n";
+        let child = "package impl;\nimport java.io.*;\nimport java.util.*;\npublic class Child implements api.Base {\n    public void save(List<String> values) {}\n    public void save(int count) {}\n}\n";
+        let files = [index("api/Base.java", base), index("impl/Child.java", child)];
+        assert_eq!(
+            targets(&files, "impl/Child.java", "super.api.Base#save(java.util.List)"),
+            [where_is("api/Base.java", base, "save")]
+        );
+        let int_target = targets(&files, "impl/Child.java", "super.api.Base#save(int)");
+        assert_eq!(int_target.len(), 1);
+        assert!(int_target[0].starts_with("api/Base.java:3:"), "{int_target:?}");
+        assert_ne!(
+            int_target,
+            targets(&files, "impl/Child.java", "super.api.Base#save(java.util.List)")
+        );
+        let down = resolvable_markers(&files, "api/Base.java", "save");
+        assert_eq!(down, ["all.api.Base#save(java.util.List)", "all.api.Base#save(int)"]);
     }
 
     #[test]
