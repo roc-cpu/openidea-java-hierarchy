@@ -186,11 +186,6 @@ impl DocumentIndexer for Hierarchy {
                     method.name_range,
                 ));
                 if method.overridable {
-                    // 只有主候选发布向下标记，避免同一位置出现两个箭头。
-                    edges.markers.push(anchor(
-                        &format!("all.{owner}#{}", members[0]),
-                        method.name_range,
-                    ));
                     let positional = declared_positional(
                         &method.name,
                         &types,
@@ -200,6 +195,17 @@ impl DocumentIndexer for Hierarchy {
                     let super_member = positional
                         .clone()
                         .unwrap_or_else(|| member(&method.name, &types));
+                    // 所有候选都发布向下标记，保持关系命名空间一致。
+                    for member in &members {
+                        edges
+                            .markers
+                            .push(anchor(&format!("all.{owner}#{member}"), method.name_range));
+                        if member != &super_member {
+                            edges
+                                .definitions
+                                .push(anchor(&format!("super.{owner}#{member}"), method.name_range));
+                        }
+                    }
                     edges.definitions.push(anchor(
                         &format!("super.{owner}#{super_member}"),
                         method.name_range,
@@ -246,7 +252,7 @@ impl DocumentIndexer for Hierarchy {
                             &method.type_parameters,
                             &arguments,
                         );
-                        let mut parent_members = vec![member(&method.name, &types)];
+                        let mut parent_members = members.clone();
                         for member in substituted
                             .into_iter()
                             .filter(|member| member.contains('$') || member.contains('#'))
@@ -2031,6 +2037,10 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
         let resolved = resolve_dotted(model, base).unwrap_or_else(|| base.to_owned());
         return vec![with_suffix(resolved)];
     }
+    if JAVA_LANG.contains(&base) {
+        // java.lang 的类型优先于任何按需导入，且唯一。
+        return vec![with_suffix(format!("java.lang.{base}"))];
+    }
     if erasure.is_empty()
         || type_variables.iter().any(|variable| variable == base)
         || is_primitive(base)
@@ -2055,9 +2065,6 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
     // 顺序即优先级：java.lang、按需导入、同包兜底。主候选决定标记，全部候选都会发布定义，
     // 让不同文件的主候选能命中对方发布的候选定义，同时避免同一位置出现两个箭头。
     let mut out: Vec<String> = Vec::new();
-    if JAVA_LANG.contains(&base) {
-        out.push(with_suffix(format!("java.lang.{base}")));
-    }
     // 按需导入按包名排序，并用 JDK 类型表消除导入顺序依赖。
     let mut packages: Vec<&String> = model.on_demand.iter().collect();
     packages.sort();
@@ -2065,13 +2072,16 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
         .iter()
         .find(|package| jdk_package(base) == Some(package.as_str()))
     {
+        // 已知 JDK 类型只保留唯一候选，避免把不存在的包发布成关系键。
         out.push(with_suffix(qualify(package.as_str(), base)));
-    } else {
+    } else if !packages.is_empty() {
+        // 项目类型：所有按需导入都是候选，全部发布到关系命名空间，由宿主匹配真实声明。
         for package in packages {
             out.push(with_suffix(qualify(package.as_str(), base)));
         }
+    } else {
+        out.push(with_suffix(qualify(&model.package, base)));
     }
-    out.push(with_suffix(qualify(&model.package, base)));
     out.dedup();
     out
 }
@@ -4478,7 +4488,7 @@ mod tests {
         let files = [index("a/Base.java", base), index("b/Child.java", child)];
         assert_eq!(
             resolvable_markers(&files, "b/Child.java", "find"),
-            ["super.a.Base#find(#0)"]
+            ["super.a.Base#find(T)", "super.a.Base#find(#0)"]
         );
         assert_eq!(
             resolvable_markers(&files, "a/Base.java", "find"),
@@ -4607,7 +4617,7 @@ mod tests {
         let files = [index("a/Base.java", base), index("a/Child.java", child)];
         assert_eq!(
             resolvable_markers(&files, "a/Child.java", "save"),
-            ["super.a.Base#save(#0)"]
+            ["super.a.Base#save(T)", "super.a.Base#save(#0)"]
         );
         assert_eq!(
             resolvable_markers(&files, "a/Base.java", "save"),
@@ -4785,6 +4795,27 @@ mod tests {
         let model = parse_java(text);
         // 注解元素不参与方法重写关系，不索引。
         assert!(model.types[0].methods.is_empty(), "{:?}", model.types[0].methods);
+    }
+
+    #[test]
+    fn project_dto_with_second_wildcard_import_keeps_navigation() {
+        let user = "package model;\npublic class User {}\n";
+        let base = "package api;\nimport model.*;\nimport java.util.*;\npublic interface Base { void save(User value); }\n";
+        let child = "package impl;\nimport model.User;\npublic class Child implements api.Base {\n    public void save(User value) {}\n}\n";
+        let files = [
+            index("model/User.java", user),
+            index("api/Base.java", base),
+            index("impl/Child.java", child),
+        ];
+        // model.User 是项目类型，java.util.* 里没有；两边都必须落到 model.User。
+        assert_eq!(
+            resolvable_markers(&files, "impl/Child.java", "save"),
+            ["super.api.Base#save(model.User)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(model.User)"]
+        );
     }
 
     #[test]
