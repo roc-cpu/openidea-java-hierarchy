@@ -4601,6 +4601,153 @@ mod tests {
     }
 
     #[test]
+    fn multiple_type_bounds_match() {
+        let base = "package a;\ninterface Base { <T extends Number & Comparable<T>> void save(T value); }\n";
+        let child = "package a;\nclass Child implements Base {\n    public <T extends Number & Comparable<T>> void save(T value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(#0)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(T)", "all.a.Base#save(#0)"]
+        );
+    }
+
+    #[test]
+    fn annotated_parameter_types_match() {
+        let base = "package a;\ninterface Base { void save(@Deprecated String value); }\n";
+        let child = "package a;\nclass Child implements Base {\n    public void save(@Deprecated final String value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(java.lang.String)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(java.lang.String)"]
+        );
+    }
+
+    #[test]
+    fn generic_array_parameters_match() {
+        let base = "package a;\nimport java.util.*;\ninterface Base { void save(List<String>[] values); }\n";
+        let child = "package a;\nimport java.util.*;\nclass Child implements Base {\n    public void save(List<String>[] values) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(java.util.List[])"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(java.util.List[])"]
+        );
+    }
+
+    #[test]
+    fn qualified_generic_parent_matches() {
+        let base = "package a;\nimport java.util.*;\ninterface Base<T> { void save(T value); }\n";
+        let child = "package b;\nimport java.util.*;\nclass Child implements a.Base<String> {\n    public void save(String value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("b/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "b/Child.java", "save"),
+            ["super.a.Base#save($0)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save($0)"]
+        );
+    }
+
+    #[test]
+    fn wildcard_bounds_match() {
+        let base = "package a;\nimport java.util.*;\ninterface Base { void save(List<? extends Number> values); }\n";
+        let child = "package a;\nimport java.util.*;\nclass Child implements Base {\n    public void save(List<? extends Number> values) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(java.util.List)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(java.util.List)"]
+        );
+    }
+
+    #[test]
+    fn recursive_generic_bound_matches() {
+        let base = "package a;\ninterface Base<T extends Base<T>> { void save(T value); }\n";
+        let child = "package a;\nclass Child implements Base<Child> {\n    public void save(Child value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save($0)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save($0)"]
+        );
+    }
+
+    #[test]
+    fn raw_parent_does_not_guess_positions() {
+        let base = "package a;\nimport java.util.*;\ninterface Base<T> { void save(T value); }\n";
+        let child = "package a;\nimport java.util.*;\nclass Child implements Base {\n    public void save(Object value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        // 与作者既有测试一致：raw 父类不猜测类型实参的位置。
+        assert!(resolvable_markers(&files, "a/Child.java", "save").is_empty());
+    }
+
+    #[test]
+    fn record_compact_constructor_is_not_a_method() {
+        let text = "package a;\nrecord R(int x) {\n    R {\n        if (x < 0) throw new IllegalArgumentException();\n    }\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].name, "R");
+        assert!(model.types[0].methods.is_empty(), "{:?}", model.types[0].methods);
+    }
+
+    #[test]
+    fn multiple_top_level_types_are_indexed() {
+        let text = "package a;\nclass A {}\nclass B {\n    void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types.len(), 2);
+        assert_eq!(model.types[1].methods[0].name, "run");
+    }
+
+    #[test]
+    fn enum_with_fields_and_constructor_is_indexed() {
+        let text = "package a;\nenum E {\n    A(1), B(2);\n    private final int code;\n    E(int code) { this.code = code; }\n    public int getCode() { return code; }\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1);
+        assert_eq!(model.types[0].methods[0].name, "getCode");
+    }
+
+    #[test]
+    fn static_method_import_is_not_a_type() {
+        let text = "package a;\nimport static java.util.Collections.emptyList;\nclass Demo {\n    void go() { emptyList(); }\n}\n";
+        let model = parse_java(text);
+        assert!(model.imports.is_empty());
+        assert!(model.on_demand.is_empty());
+    }
+
+    #[test]
+    fn nested_annotation_arguments_are_skipped() {
+        let text = "package a;\nclass Demo {\n    @Foo(@Bar(1))\n    public void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn qualified_permits_clause_is_not_a_parent() {
+        let text = "package a;\nsealed class Base permits a.A, a.B {}\nfinal class A extends Base {}\nfinal class B extends Base {}\n";
+        let model = parse_java(text);
+        assert!(model.types[0].parents.is_empty());
+        assert_eq!(parent_names(&model.types[1].parents), ["Base"]);
+    }
+
+    #[test]
     fn same_package_types_from_other_files_resolve() {
         let base = "package a;\ninterface Base { void save(User value); }\n";
         let child = "package a;\nclass Child implements Base {\n    public void save(User value) {}\n}\n";
