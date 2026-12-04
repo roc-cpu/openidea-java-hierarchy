@@ -408,7 +408,7 @@ impl Providers for Hierarchy {
     }
 }
 
-fn parse_field(cursor: &mut Cursor) -> Option<FieldDecl> {
+fn parse_field(cursor: &mut Cursor) -> Option<Vec<FieldDecl>> {
     let saved = snapshot(cursor);
     let mut annotations = Vec::new();
     let mut tokens = Vec::new();
@@ -427,7 +427,10 @@ fn parse_field(cursor: &mut Cursor) -> Option<FieldDecl> {
             }
             continue;
         }
-        if cursor.rest().starts_with(';') || cursor.rest().starts_with('=') {
+        if cursor.rest().starts_with(';')
+            || cursor.rest().starts_with('=')
+            || cursor.rest().starts_with(',')
+        {
             break;
         }
         if cursor.rest().starts_with(['(', '{', '}']) || cursor.rest().is_empty() {
@@ -454,27 +457,63 @@ fn parse_field(cursor: &mut Cursor) -> Option<FieldDecl> {
         restore(cursor, saved);
         return None;
     }
-    let name = tokens.pop()?;
-    // 泛型实参不参与类型解析，`List<User>` 的类型就是 `List`。
-    let type_name = without_type_arguments(&tokens.pop()?);
+    let mut name = tokens.pop()?;
+    // 泛型实参不参与类型解析，List<User> 的类型就是 List；数组字段按元素类型解析。
+    let type_name = without_type_arguments(&tokens.pop()?)
+        .trim_end_matches("[]")
+        .to_owned();
     if !is_ident(&name) || !type_name.split('.').all(is_ident) {
         restore(cursor, saved);
         return None;
     }
-    // 位置取在字段名之后、跳过 `=` 前的空白之前，否则带初始值的字段会偏移。
-    let name_range = Range::new(shift_back(name_end, &name), name_end);
-    while !cursor.rest().is_empty() && !cursor.rest().starts_with(';') {
-        cursor.bump();
+    // 一个声明可以带多个逗号分隔的变量，如 UserService first, second;。
+    let mut fields = Vec::new();
+    let mut end = name_end;
+    loop {
+        fields.push(FieldDecl {
+            name: name.clone(),
+            name_range: Range::new(shift_back(end, &name), end),
+            type_name: type_name.clone(),
+            annotations: annotations.clone(),
+        });
+        // 跳过初始化表达式，括号/花括号里的逗号和分号不算声明符分隔。
+        let mut depth = 0i32;
+        loop {
+            cursor.skip_gap();
+            if cursor.rest().is_empty() {
+                break;
+            }
+            if depth == 0 && cursor.rest().starts_with([',', ';']) {
+                break;
+            }
+            let Some(ch) = cursor.bump() else {
+                break;
+            };
+            match ch {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if cursor.rest().starts_with(',') {
+            cursor.bump();
+            cursor.skip_gap();
+            let Some((next, next_end, _)) = read_type_token(cursor) else {
+                break;
+            };
+            if !is_ident(&next) {
+                break;
+            }
+            name = next;
+            end = next_end;
+            continue;
+        }
+        break;
     }
     if cursor.rest().starts_with(';') {
         cursor.bump();
     }
-    Some(FieldDecl {
-        name,
-        name_range,
-        type_name,
-        annotations,
-    })
+    Some(fields)
 }
 
 fn annotations_in(header: &str) -> Vec<String> {
@@ -651,9 +690,27 @@ fn contains(range: Range, at: Position) -> bool {
 }
 
 /// 把类型解析成全限定名：带包名的原样返回，否则查导入和本文件里声明的类型。查不到返回 `None`。
+/// 带点的类型名：第一段是已知类型时补上包名，否则原样返回。
+/// 这样 Outer.Inner 能变成 a.Outer.Inner，而 java.util.Map.Entry 不会被误改。
+fn resolve_dotted(model: &FileModel, name: &str) -> Option<String> {
+    let (first, rest) = name.split_once('.')?;
+    let resolved = if let Some((_, qualified)) =
+        model.imports.iter().find(|(simple, _)| simple == first)
+    {
+        qualified.clone()
+    } else if model.types.iter().any(|ty| ty.name == first) {
+        qualify(&model.package, first)
+    } else if JAVA_LANG.contains(&first) {
+        format!("java.lang.{first}")
+    } else {
+        return Some(name.to_owned());
+    };
+    Some(format!("{resolved}.{rest}"))
+}
+
 fn resolve_type(model: &FileModel, name: &str) -> Option<String> {
     if name.contains('.') {
-        return Some(name.to_owned());
+        return resolve_dotted(model, name);
     }
     // 单类型导入优先于同包类型和按需导入。
     if let Some((_, qualified)) = model.imports.iter().find(|(simple, _)| simple == name) {
@@ -681,8 +738,10 @@ fn resolve_type(model: &FileModel, name: &str) -> Option<String> {
 /// 父类、字段和返回类型用的解析：单类型导入和本文件声明优先，其余按同包处理。
 /// 不引入按需导入候选，避免同包类型被 import java.util.* 抢走（参数类型由 type_candidates 处理）。
 fn resolve_type_name(model: &FileModel, name: &str) -> Option<String> {
+    // 数组字段/返回值按元素类型解析。
+    let name = name.trim_end_matches("[]");
     if name.contains('.') {
-        return Some(name.to_owned());
+        return resolve_dotted(model, name);
     }
     if let Some((_, qualified)) = model.imports.iter().find(|(simple, _)| simple == name) {
         return Some(qualified.clone());
@@ -999,10 +1058,16 @@ fn parse_type(cursor: &mut Cursor, calls: &mut Vec<Call>) -> Option<TypeDecl> {
                 methods.push(method);
                 continue;
             }
-            if let Some(field) = parse_field(cursor) {
-                fields.push(field);
+            if let Some(mut found) = parse_field(cursor) {
+                fields.append(&mut found);
                 continue;
             }
+        }
+        if cursor.rest().starts_with("new ") || cursor.rest().starts_with("new\t") {
+            // 字段初始化里的 new Foo() { ... } 不是方法声明，整个 new 关键字跳过，
+            // 匿名类体随后由花括号分支跳过。
+            skip_word(cursor, "new");
+            continue;
         }
         if cursor
             .rest()
@@ -1109,6 +1174,7 @@ fn parse_method(cursor: &mut Cursor, calls: &mut Vec<Call>) -> Option<MethodDecl
         || name == "while"
         || name == "switch"
         || name == "catch"
+        || return_type == "new"
     {
         restore(cursor, saved);
         return None;
@@ -1179,6 +1245,10 @@ fn parse_method(cursor: &mut Cursor, calls: &mut Vec<Call>) -> Option<MethodDecl
             } else if !scan_call(cursor, calls) {
                 cursor.bump();
             }
+        }
+        if tokens.len() < 2 {
+            // 构造函数或匿名类：方法体已消费，但不作为可重写方法索引。
+            return None;
         }
         return Some(declared(cursor));
     }
@@ -1790,7 +1860,8 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
     let suffix = &erasure[base.len()..];
     let with_suffix = |name: String| format!("{name}{suffix}");
     if base.contains('.') {
-        return vec![with_suffix(base.to_owned())];
+        let resolved = resolve_dotted(model, base).unwrap_or_else(|| base.to_owned());
+        return vec![with_suffix(resolved)];
     }
     if erasure.is_empty()
         || type_variables.iter().any(|variable| variable == base)
@@ -4108,5 +4179,210 @@ mod tests {
             assert!(plain.contains("int n"), "{literal}: {plain}");
             assert!(!plain.contains('@'));
         }
+    }
+
+    #[test]
+    fn array_injected_fields_point_to_the_component_bean() {
+        let service = "package a;\n@Service\nclass UserService {}\n";
+        let demo = "package a;\nclass Demo {\n    @Autowired\n    UserService[] services;\n}\n";
+        let files = [index("UserService.java", service), index("Demo.java", demo)];
+        assert_eq!(
+            marker_targets(&files, "Demo.java", "services"),
+            [where_is("UserService.java", service, "UserService")]
+        );
+    }
+
+    #[test]
+    fn text_blocks_do_not_swallow_later_methods() {
+        let text = "package a;\nclass Demo {\n    String sql = \"\"\"\n        select 1;\n        \"\"\";\n    void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn anonymous_class_methods_are_not_indexed() {
+        let text = "package a;\nclass Demo {\n    Runnable r = new Runnable() {\n        public void run() {}\n    };\n}\n";
+        let (_, _, edges) = index("Demo.java", text);
+        assert!(
+            !edges.definitions.iter().any(|anchor| anchor.key.contains("#run(")),
+            "{:?}",
+            edges.definitions.iter().map(|a| &a.key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn lambda_field_does_not_swallow_later_methods() {
+        let text = "package a;\nclass Demo {\n    Runnable r = () -> { System.out.println(\"x\"); };\n    void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn multiple_injected_declarators_each_get_a_marker() {
+        let service = "package a;\n@Service\nclass UserService {}\n";
+        let demo = "package a;\nclass Demo {\n    @Autowired\n    UserService first, second;\n}\n";
+        let files = [index("UserService.java", service), index("Demo.java", demo)];
+        assert_eq!(
+            keys_at(&files, "Demo.java", "first", |edges| &edges.markers),
+            ["bean.a.UserService#bean"]
+        );
+        assert_eq!(
+            keys_at(&files, "Demo.java", "second", |edges| &edges.markers),
+            ["bean.a.UserService#bean"]
+        );
+    }
+
+    #[test]
+    fn record_types_are_indexed() {
+        let text = "package a;\nrecord Point(int x, int y) {\n    public int sum() { return x + y; }\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].name, "Point");
+        assert_eq!(model.types[0].methods.len(), 1);
+        assert_eq!(model.types[0].methods[0].name, "sum");
+    }
+
+    #[test]
+    fn sealed_class_permits_is_not_a_parent() {
+        let text = "package a;\nsealed class Base permits A, B {}\nfinal class A extends Base {}\nfinal class B extends Base {}\n";
+        let model = parse_java(text);
+        assert!(model.types[0].parents.is_empty());
+        assert_eq!(parent_names(&model.types[1].parents), ["Base"]);
+    }
+
+    #[test]
+    fn interface_static_private_and_default_methods() {
+        let text = "package a;\ninterface Base {\n    static void main(String[] args) {}\n    private void helper() {}\n    default void run() {}\n}\n";
+        let (_, _, edges) = index("Base.java", text);
+        let lines = |prefix: &str| -> Vec<u32> {
+            edges
+                .markers
+                .iter()
+                .filter(|a| a.key.starts_with(prefix))
+                .map(|a| a.range.start.line)
+                .collect()
+        };
+        assert_eq!(lines("all."), [4]);
+    }
+
+    #[test]
+    fn enum_abstract_methods_are_indexed() {
+        let text = "package a;\nenum E {\n    A { void run() {} };\n    abstract void run();\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn annotation_array_values_do_not_break_method_parsing() {
+        let text = "package a;\nclass Demo {\n    @Foo({1, 2})\n    public void run() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1);
+        assert_eq!(model.types[0].methods[0].name, "run");
+    }
+
+    #[test]
+    fn this_and_super_calls_are_not_receivers() {
+        let text = "package a;\nclass Demo {\n    void go() { this.save(); super.save(); }\n}\n";
+        let (_, _, edges) = index("Demo.java", text);
+        assert!(
+            edges.references.is_empty(),
+            "{:?}",
+            edges.references.iter().map(|a| &a.key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn generic_method_type_variables_match_across_packages() {
+        let base = "package a;\ninterface Base { <T> T find(T id); }\n";
+        let child = "package b;\nclass Child implements a.Base {\n    public <T> T find(T id) { return null; }\n}\n";
+        let files = [index("a/Base.java", base), index("b/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "b/Child.java", "find"),
+            ["super.a.Base#find(#0)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "find"),
+            ["all.a.Base#find(T)", "all.a.Base#find(#0)"]
+        );
+    }
+
+    #[test]
+    fn wildcard_parameter_types_match() {
+        let base = "package a;\nimport java.util.*;\ninterface Base { void save(List<?> values); }\n";
+        let child = "package b;\nimport java.util.*;\nclass Child implements a.Base {\n    public void save(List<?> values) {}\n}\n";
+        let files = [index("a/Base.java", base), index("b/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "b/Child.java", "save"),
+            ["super.a.Base#save(java.util.List)"]
+        );
+    }
+
+    #[test]
+    fn qualified_nested_parameter_types_match() {
+        let base = "package a;\nclass Outer { static class Inner {} }\ninterface Base { void save(Outer.Inner value); }\n";
+        let child = "package b;\nclass Child implements a.Base {\n    public void save(a.Outer.Inner value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("b/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "b/Child.java", "save"),
+            ["super.a.Base#save(a.Outer.Inner)"]
+        );
+    }
+
+    #[test]
+    fn static_nested_class_methods_are_not_indexed() {
+        let text = "package a;\nclass Outer {\n    static class Inner {\n        void run() {}\n    }\n}\n";
+        let (_, _, edges) = index("Outer.java", text);
+        assert!(
+            !edges.definitions.iter().any(|a| a.key.contains("#run(")),
+            "{:?}",
+            edges.definitions.iter().map(|a| &a.key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn anonymous_class_field_does_not_swallow_later_methods() {
+        let text = "package a;\nclass Demo {\n    Runnable r = new Runnable() {\n        public void run() {}\n    };\n    void go() {}\n}\n";
+        let model = parse_java(text);
+        assert_eq!(model.types[0].methods.len(), 1, "{:?}", model.types[0].methods);
+        assert_eq!(model.types[0].methods[0].name, "go");
+    }
+
+    #[test]
+    fn multiple_annotations_and_final_field_are_indexed() {
+        let service = "package a;\n@Service\nclass UserService {}\n";
+        let demo = "package a;\nclass Demo {\n    @Autowired\n    @Deprecated\n    final UserService service;\n}\n";
+        let files = [index("UserService.java", service), index("Demo.java", demo)];
+        assert_eq!(
+            marker_targets(&files, "Demo.java", "service"),
+            [where_is("UserService.java", service, "UserService")]
+        );
+    }
+
+    #[test]
+    fn dotted_annotation_name_is_recognized() {
+        let service = "package a;\n@Service\nclass UserService {}\n";
+        let demo = "package a;\nclass Demo {\n    @org.springframework.beans.factory.annotation.Autowired\n    UserService service;\n}\n";
+        let files = [index("UserService.java", service), index("Demo.java", demo)];
+        assert_eq!(
+            marker_targets(&files, "Demo.java", "service"),
+            [where_is("UserService.java", service, "UserService")]
+        );
+    }
+
+    #[test]
+    fn same_package_types_from_other_files_resolve() {
+        let base = "package a;\ninterface Base { void save(User value); }\n";
+        let child = "package a;\nclass Child implements Base {\n    public void save(User value) {}\n}\n";
+        let files = [index("a/Base.java", base), index("a/Child.java", child)];
+        assert_eq!(
+            resolvable_markers(&files, "a/Child.java", "save"),
+            ["super.a.Base#save(a.User)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "a/Base.java", "save"),
+            ["all.a.Base#save(a.User)"]
+        );
     }
 }
