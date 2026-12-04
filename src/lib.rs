@@ -131,6 +131,8 @@ impl DocumentIndexer for Hierarchy {
         let model = parse_java(&doc.text);
         // 同包类型优先于按需导入：用项目符号索引确认同包是否真的存在该类型。
         let project = host::project_of(&doc.path);
+        // 包名在路径里是目录分隔的：com.api 对应 /com/api/，不是 /com.api/。
+        let package_path = model.package.replace('.', "/");
         let same_package = |name: &str| -> bool {
             let Some(project) = &project else {
                 return false;
@@ -149,7 +151,7 @@ impl DocumentIndexer for Hierarchy {
                         || symbol
                             .location
                             .path
-                            .contains(&format!("/{}/", model.package)))
+                            .contains(&format!("/{}/", package_path)))
             })
         };
         let mut edges = Edges::default();
@@ -4919,6 +4921,72 @@ mod tests {
         assert_eq!(
             resolvable_markers(&files, "/project/api/Base.java", "save"),
             ["all.api.Base#save(api.User)"]
+        );
+    }
+
+    #[test]
+    fn dotted_package_same_name_dto_keeps_precedence() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/src/main/java/com/api/User.java",
+            "package com.api;\npublic class User {}\n",
+        );
+        host.add_file(
+            "/project/src/main/java/model/User.java",
+            "package model;\npublic class User {}\n",
+        );
+        host.add_file(
+            "/project/src/main/java/com/api/Base.java",
+            "package com.api;\nimport model.*;\npublic interface Base { void save(User value); }\n",
+        );
+        host.add_file(
+            "/project/src/main/java/impl/Child.java",
+            "package impl;\npublic class Child implements com.api.Base {\n    @Override public void save(com.api.User value) {}\n    public void save(model.User value) {}\n}\n",
+        );
+        host.set_symbols(
+            "/project",
+            vec![SymbolInfo {
+                name: "User".into(),
+                kind: "class".into(),
+                container: None,
+                location: Location {
+                    path: "/project/src/main/java/com/api/User.java".into(),
+                    range: Range::default(),
+                },
+            }],
+        );
+        let base = "package com.api;\nimport model.*;\npublic interface Base { void save(User value); }\n";
+        let child = "package impl;\npublic class Child implements com.api.Base {\n    @Override public void save(com.api.User value) {}\n    public void save(model.User value) {}\n}\n";
+        let e1 = Hierarchy.index(&IndexDocument {
+            path: "/project/src/main/java/com/api/Base.java".into(),
+            text: base.into(),
+            symbols: vec![],
+        });
+        let e2 = Hierarchy.index(&IndexDocument {
+            path: "/project/src/main/java/impl/Child.java".into(),
+            text: child.into(),
+            symbols: vec![],
+        });
+        let files = vec![
+            (
+                "/project/src/main/java/com/api/Base.java".to_string(),
+                base.to_string(),
+                e1,
+            ),
+            (
+                "/project/src/main/java/impl/Child.java".to_string(),
+                child.to_string(),
+                e2,
+            ),
+        ];
+        // com.api.User 是同包类型；model.User 重载不能连进来。
+        assert_eq!(
+            resolvable_markers(&files, "/project/src/main/java/impl/Child.java", "save"),
+            ["super.com.api.Base#save(com.api.User)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "/project/src/main/java/com/api/Base.java", "save"),
+            ["all.com.api.Base#save(com.api.User)"]
         );
     }
 
