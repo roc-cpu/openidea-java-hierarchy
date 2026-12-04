@@ -2079,6 +2079,8 @@ fn type_candidates(model: &FileModel, type_variables: &[String], erasure: &str) 
         for package in packages {
             out.push(with_suffix(qualify(package.as_str(), base)));
         }
+        // 同包类型优先于按需导入，必须保留同包候选，否则接口同包的 DTO 会解析到不存在的包。
+        out.push(with_suffix(qualify(&model.package, base)));
     } else {
         out.push(with_suffix(qualify(&model.package, base)));
     }
@@ -4815,6 +4817,27 @@ mod tests {
         assert_eq!(
             resolvable_markers(&files, "api/Base.java", "save"),
             ["all.api.Base#save(model.User)"]
+        );
+    }
+
+    #[test]
+    fn same_package_dto_with_unrelated_wildcard_keeps_navigation() {
+        let user = "package api;\npublic class User {}\n";
+        let base = "package api;\nimport java.util.*;\npublic interface Base { void save(User value); }\n";
+        let child = "package impl;\nimport api.User;\npublic class Child implements api.Base {\n    @Override public void save(User value) {}\n}\n";
+        let files = [
+            index("api/User.java", user),
+            index("api/Base.java", base),
+            index("impl/Child.java", child),
+        ];
+        // User 在接口自己的包 api 里，java.util.* 是无关导入；两边都必须落到 api.User。
+        assert_eq!(
+            resolvable_markers(&files, "impl/Child.java", "save"),
+            ["super.api.Base#save(api.User)"]
+        );
+        assert_eq!(
+            resolvable_markers(&files, "api/Base.java", "save"),
+            ["all.api.Base#save(api.User)"]
         );
     }
 
