@@ -1404,6 +1404,13 @@ fn parse_method(cursor: &mut Cursor, calls: &mut Vec<Call>) -> Option<MethodDecl
         range: Range::new(start, cursor.position()),
     };
     cursor.skip_gap();
+    if cursor.rest().starts_with(',') {
+        // 参数列表后是逗号的不是方法声明，比如枚举常量 NAME(...)。
+        // 此时若继续往下走"逐字扫描到方法体"的分支，会一路扫到常量区末尾
+        // 的分号再整体回退，外层循环又逐字符重试，枚举常量区因此平方级重复解析。
+        restore(cursor, saved);
+        return None;
+    }
     if cursor.rest().starts_with(';') {
         cursor.bump();
         // 没有返回类型又没有方法体的不是方法声明，比如带参数的枚举常量。

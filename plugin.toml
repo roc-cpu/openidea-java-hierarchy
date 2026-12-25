@@ -1,6 +1,6 @@
 id = "roc.java-hierarchy"
 name = "Java Hierarchy"
-version = "0.1.0"
+version = "0.1.1"
 description = "Java 父子类方法互跳，精确跳转同名方法，并从图标跳到 Spring Bean 定义。"
 authors = ["roc"]
 license = "Apache-2.0"
